@@ -48,7 +48,7 @@ build information.
 | Recording | Processing |
 | --- | --- |
 | Live | Remove DC offset and normalize to −0.3 dBFS with shared stereo gain. |
-| Prerecord | Compress at −12 dB, 2:1, with 2 s attack/9 s release; normalize to 0 dBFS, then limit to −4 dBFS without makeup gain. |
+| Prerecord | Compress at −12 dB and 2:1 with a 100 ms attack and a 9 s release, normalize to 0 dBFS, then limit to −4 dBFS without makeup gain. |
 
 Prerecord processing approximates Audacity's legacy effects. Its original 3 s/10 s
 compressor timing, noise-floor control and soft limiter do not map directly to
