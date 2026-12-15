@@ -209,26 +209,7 @@ func (c *Client) DownloadFile(localPath, dropboxPath string) error {
 	return closeErr
 }
 
-func (c *Client) UploadFileSoundcloud(localPath, name, soundcloudPath string) error {
-	remotePath := c.remotePath(soundcloudPath, name)
-	return c.UploadFile(localPath, remotePath)
-}
-
-func (c *Client) CopyToArchive(name, soundcloudPath, archivePath string) error {
-	fromPath := c.remotePath(soundcloudPath, name)
-	toPath := c.remotePath(archivePath, name)
-	payload, err := json.Marshal(map[string]string{
-		"from_path": fromPath,
-		"to_path":   toPath,
-	})
-	if err != nil {
-		return err
-	}
-	_, err = c.doAPIRequest("/2/files/copy_v2", payload)
-	return err
-}
-
-func (c *Client) UploadFile(localPath, remotePath string) error {
+func (c *Client) uploadFile(localPath, remotePath string) error {
 	file, err := os.Open(localPath)
 	if err != nil {
 		return err
@@ -384,18 +365,21 @@ func (c *Client) ListFilesToProcess(preprocessPath, archivePath string) ([]FileM
 	}
 	archiveNames := make(map[string]struct{}, len(archive))
 	for _, file := range archive {
-		archiveNames[file.Name] = struct{}{}
+		archiveNames[OutputKey(file.Name)] = struct{}{}
 	}
 	result := make([]FileMetadata, 0, len(preproc))
 	for _, file := range preproc {
-		if _, exists := archiveNames[c.RenameFile(file)]; !exists {
+		if _, exists := archiveNames[OutputKey(c.RenameFile(file))]; !exists {
 			result = append(result, file)
 		}
 	}
 	return result, nil
 }
 
-func (c *Client) remotePath(base, name string) string {
+// OutputKey matches the case-insensitive Dropbox name used for an output file.
+func OutputKey(name string) string { return strings.ToLower(name) }
+
+func remotePath(base, name string) string {
 	if strings.HasSuffix(base, "/") {
 		return base + name
 	}

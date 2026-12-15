@@ -3,11 +3,12 @@ package audio
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"io"
 	"math"
-	"math/rand"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -17,10 +18,11 @@ import (
 )
 
 const (
-	stereo     = "aresample=44100,aformat=sample_fmts=fltp:channel_layouts=stereo"
-	compressor = "acompressor=mode=downward:threshold=0.2511886432:ratio=2:attack=100:release=9000:knee=1:makeup=1:detection=peak:link=maximum"
-	limiter    = "alimiter=limit=0.6309573445:level_in=1:level_out=1:attack=6.2:release=50:level=false:latency=true"
-	statistics = "astats=reset=0:measure_perchannel=DC_offset+Min_level+Max_level+Number_of_samples:measure_overall=Number_of_samples"
+	floatStereo = "aformat=sample_fmts=fltp:channel_layouts=stereo"
+	stereo      = "aresample=44100," + floatStereo
+	compressor  = "acompressor=mode=downward:threshold=0.2511886432:ratio=2:attack=100:release=9000:knee=1:makeup=1:detection=peak:link=maximum"
+	limiter     = "alimiter=limit=0.6309573445:level_in=1:level_out=1:attack=6.2:release=50:level=false:latency=true"
+	statistics  = "astats=reset=0:measure_perchannel=DC_offset+Min_level+Max_level+Number_of_samples:measure_overall=Number_of_samples"
 )
 
 // CheckTools verifies the installed executables and processing options, once per run.
@@ -58,22 +60,32 @@ func Process(ctx context.Context, input, output string, live bool, artist string
 	if err != nil {
 		return err
 	}
-	work, err := os.MkdirTemp("", "rbv-audio-*")
+	programme := input
+	if !live {
+		work, err := os.MkdirTemp("", "rbv-audio-*")
+		if err != nil {
+			return err
+		}
+		defer func() {
+			_ = os.RemoveAll(work)
+		}()
+		programme = filepath.Join(work, "compressed.wav")
+	}
+	filter, err := programmeFilter(ctx, input, programme, live)
 	if err != nil {
 		return err
 	}
-	defer func() {
-		_ = os.RemoveAll(work)
-	}()
-	programme := filepath.Join(work, "programme.wav")
-	if err := processProgramme(ctx, input, programme, work, live); err != nil {
-		return err
-	}
 
-	return encodeMP3(ctx, programme, output, artist, bitrateToK(bitrate, duration), jingles)
+	return encodeMP3(ctx, programme, filter+","+floatStereo, output, artist, bitrateToK(bitrate, duration), jingles)
 }
 
-func encodeMP3(ctx context.Context, programme, output, artist, bitrate string, jingles []string) error {
+// selectJingle varies the jingle between output names and keeps retries reproducible.
+func selectJingle(artist string, jingles []string) string {
+	sum := sha256.Sum256([]byte(artist))
+	return jingles[binary.BigEndian.Uint64(sum[:8])%uint64(len(jingles))]
+}
+
+func encodeMP3(ctx context.Context, programme, filter, output, artist, bitrate string, jingles []string) error {
 	tmp, err := os.CreateTemp(filepath.Dir(output), ".rbv-*.mp3")
 	if err != nil {
 		return err
@@ -88,10 +100,10 @@ func encodeMP3(ctx context.Context, programme, output, artist, bitrate string, j
 	}()
 	args := []string{"-y"}
 	if len(jingles) > 0 {
-		jingle := jingles[rand.Intn(len(jingles))]
-		args = append(args, "-i", jingle, "-i", programme, "-filter_complex", "[0:a:0]"+stereo+",asetpts=PTS-STARTPTS[j];[1:a:0]"+stereo+",asetpts=PTS-STARTPTS[p];[j][p]concat=n=2:v=0:a=1[out]", "-map", "[out]")
+		jingle := selectJingle(artist, jingles)
+		args = append(args, "-i", jingle, "-i", programme, "-filter_complex", "[0:a:0]"+stereo+",asetpts=PTS-STARTPTS[j];[1:a:0]"+filter+",asetpts=PTS-STARTPTS[p];[j][p]concat=n=2:v=0:a=1[out]", "-map", "[out]")
 	} else {
-		args = append(args, "-i", programme, "-map", "0:a:0")
+		args = append(args, "-i", programme, "-map", "0:a:0", "-af", filter)
 	}
 	args = append(args, "-vn", "-map_metadata", "-1", "-metadata", "artist="+artist, "-ar", "44100", "-ac", "2", "-c:a", "libmp3lame", "-b:a", bitrate, tmpPath)
 	if _, err := ffmpeg(ctx, "error", args...); err != nil {
@@ -107,22 +119,29 @@ func encodeMP3(ctx context.Context, programme, output, artist, bitrate string, j
 	return nil
 }
 
-func processProgramme(ctx context.Context, input, output, work string, live bool) error {
+func programmeFilter(ctx context.Context, input, compressed string, live bool) (string, error) {
 	if live {
 		stats, err := analyze(ctx, input)
 		if err != nil {
-			return err
+			return "", err
 		}
-		return renderPCM(ctx, input, output, stereo+","+liveFilter(stats))
+		return stereo + "," + liveFilter(stats), nil
 	}
-	compressed := filepath.Join(work, "compressed.wav")
-	if err := renderPCM(ctx, input, compressed, stereo+","+compressor); err != nil {
-		return err
-	}
-	stats, err := analyze(ctx, compressed)
+
+	// Measure the samples after conversion to float32, as they are stored in the WAV.
+	out, err := ffmpeg(ctx, "info", "-y", "-i", input, "-map", "0:a:0", "-vn", "-af",
+		stereo+","+compressor+","+floatStereo+","+statistics, "-c:a", "pcm_f32le", "-rf64", "auto", compressed)
 	if err != nil {
-		return err
+		return "", err
 	}
+	stats, err := parseStats(out)
+	if err != nil {
+		return "", err
+	}
+	return prerecordFilter(stats), nil
+}
+
+func prerecordFilter(stats [2]channelStats) string {
 	peak := 0.0
 	for _, s := range stats {
 		peak = math.Max(peak, math.Max(math.Abs(s.min), math.Abs(s.max)))
@@ -131,12 +150,7 @@ func processProgramme(ctx context.Context, input, output, work string, live bool
 	if peak > 0 {
 		gain = 1 / peak
 	}
-	return renderPCM(ctx, compressed, output, stereo+",volume="+number(gain)+":precision=double,"+limiter)
-}
-
-func renderPCM(ctx context.Context, input, output, filter string) error {
-	_, err := ffmpeg(ctx, "error", "-y", "-i", input, "-map", "0:a:0", "-vn", "-af", filter, "-c:a", "pcm_f32le", "-rf64", "auto", output)
-	return err
+	return stereo + ",volume=" + number(gain) + ":precision=double," + limiter
 }
 
 type channelStats struct{ mean, min, max, samples float64 }
@@ -325,7 +339,7 @@ func parseFinite(value string) (float64, error) {
 }
 
 func ffmpeg(ctx context.Context, logLevel string, args ...string) (string, error) {
-	return command(ctx, "ffmpeg", append([]string{"-hide_banner", "-nostdin", "-v", logLevel}, args...)...)
+	return command(ctx, "ffmpeg", append([]string{"-hide_banner", "-nostdin", "-xerror", "-v", logLevel}, args...)...)
 }
 
 func command(ctx context.Context, name string, args ...string) (string, error) {
