@@ -20,7 +20,8 @@ go build -o rbv ./cmd/rbv
 
 `init` sets up Dropbox access and writes the config. `doctor` checks Dropbox paths
 and FFmpeg capabilities. A normal run lists new files and asks for confirmation.
-Only MP3s are processed; archived output names are skipped.
+Only MP3s are processed. Archived output names are skipped and duplicate output
+names across either input folder stop the run.
 
 Processing defaults to CPU count minus one, capped at four workers with a minimum
 of one. Override with `-jobs N`:
@@ -30,8 +31,10 @@ of one. Override with `-jobs N`:
 ```
 
 Downloads and uploads overlap processing. Live recordings finish before prerecords
-start. Failures cancel active work and clean up temporary files; completed Dropbox
-uploads remain in place.
+start. Failures cancel active work and clean up temporary files. An already staged
+file can finish archiving after cancellation. After an ambiguous Dropbox write
+or a conflict, the destination is accepted only if its contents match the local
+export.
 
 For a Windows build without cgo, run in PowerShell:
 
@@ -54,13 +57,15 @@ Prerecord processing approximates Audacity's legacy effects. Its original 3 s/10
 compressor timing, noise-floor control and soft limiter do not map directly to
 FFmpeg. The replacement limiter uses 6.2 ms lookahead and 50 ms release.
 
-Output is 44.1 kHz stereo MP3, encoded once using lossless temporary files. Allow
-space for these intermediates on long recordings. The bitrate follows the source,
+Output is 44.1 kHz stereo MP3, encoded once. Prerecords use one lossless temporary
+WAV per worker, so allow space for long recordings. The bitrate follows the source,
 rounded to a supported MP3 rate, with a 192 kb/s fallback. Recordings over 90 minutes
 use 224 kb/s instead of the previous 210 kb/s request.
 
-One random jingle is prepended after programme processing. Jingles and MP3 encoding
-can exceed the programme's peak target. The artist tag comes from the output filename.
+One jingle is selected by output name from the configured list and prepended after
+programme processing. The same inputs and settings select the same jingle on a
+retry. Jingles and MP3 encoding can exceed the programme's peak target. The
+artist tag comes from the output filename.
 
 ## Configuration
 

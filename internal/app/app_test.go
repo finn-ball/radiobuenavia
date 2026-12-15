@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -90,5 +91,54 @@ func TestPipelineStopsOnStageFailure(t *testing.T) {
 				t.Fatalf("error=%v active=%d", err, active.Load())
 			}
 		})
+	}
+}
+
+func TestCheckOutputCollisions(t *testing.T) {
+	modified := time.Date(2026, time.March, 18, 0, 0, 0, 0, time.UTC)
+	first := dropbox.FileMetadata{Name: "Show.mp3", PathLower: "/live/show.mp3", ClientModified: modified}
+	second := dropbox.FileMetadata{Name: "SHOW.MP3", PathLower: "/prerecord/show.mp3", ClientModified: modified}
+	dbx := &dropbox.Client{}
+	err := checkOutputCollisions(dbx, []dropbox.FileMetadata{first}, []dropbox.FileMetadata{second})
+	if err == nil || !strings.Contains(err.Error(), first.PathLower) || !strings.Contains(err.Error(), second.PathLower) {
+		t.Fatalf("expected a collision with both paths, got %v", err)
+	}
+	if err := checkOutputCollisions(dbx, []dropbox.FileMetadata{first, first}, nil); err == nil {
+		t.Fatal("expected a duplicate within the live queue")
+	}
+	second.ClientModified = modified.AddDate(0, 0, 1)
+	if err := checkOutputCollisions(dbx, []dropbox.FileMetadata{first}, []dropbox.FileMetadata{second}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestPublishArchivesConfirmedStageAfterCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	archived := false
+	err := publish(ctx, "show.mp3", func(context.Context) error {
+		cancel()
+		return nil
+	}, func(ctx context.Context) error {
+		if ctx.Err() != nil {
+			t.Fatal(ctx.Err())
+		}
+		if _, ok := ctx.Deadline(); !ok {
+			t.Fatal("archive confirmation context must be bounded")
+		}
+		archived = true
+		return nil
+	})
+	if err != nil || !archived {
+		t.Fatalf("archive confirmation: %v, %v", archived, err)
+	}
+	if err := publish(ctx, "show.mp3", func(context.Context) error {
+		t.Fatal("started a new upload after cancellation")
+		return nil
+	}, func(context.Context) error {
+		t.Fatal("archived without staging")
+		return nil
+	}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected cancellation, got %v", err)
 	}
 }

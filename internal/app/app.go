@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"os"
@@ -63,6 +64,9 @@ func (a *App) Run() error {
 	if len(liveFiles) == 0 && len(prerecordFiles) == 0 {
 		return nil
 	}
+	if err := checkOutputCollisions(dbx, liveFiles, prerecordFiles); err != nil {
+		return err
+	}
 	if !promptConfirm("\nProceed? (Y/n)") {
 		log.Print("Goodbye!")
 		return nil
@@ -91,7 +95,7 @@ func (a *App) listPass(dbx *dropbox.Client, label, preprocessPath string) ([]dro
 	}
 	fmt.Printf("\nFiles to process (%s) (%d):\n\n", label, len(preproc))
 	for _, file := range preproc {
-		fmt.Printf("%s -> %s\n", file.Name, withMp3Ext(dbx.RenameFile(file)))
+		fmt.Printf("%s -> %s\n", file.Name, dbx.RenameFile(file))
 	}
 	return preproc, nil
 }
@@ -101,15 +105,6 @@ func (a *App) runPass(dbx *dropbox.Client, jingles []string, live bool, preproc 
 		return nil
 	}
 
-	// Catch ambiguous remote destinations before concurrent work can overwrite one.
-	names := make(map[string]bool, len(preproc))
-	for _, file := range preproc {
-		name := strings.ToLower(withMp3Ext(dbx.RenameFile(file)))
-		if names[name] {
-			return fmt.Errorf("multiple programmes map to the same output name: %s", name)
-		}
-		names[name] = true
-	}
 	tmpDir, err := os.MkdirTemp("", "rbv-pass-*")
 	if err != nil {
 		return err
@@ -126,7 +121,7 @@ func (a *App) runPass(dbx *dropbox.Client, jingles []string, live bool, preproc 
 				return downloadResult{}, err
 			}
 			result := downloadResult{
-				name:       withMp3Ext(dbx.RenameFile(file)),
+				name:       dbx.RenameFile(file),
 				importPath: filepath.Join(dir, "input.mp3"),
 				exportPath: filepath.Join(dir, "output.mp3"),
 			}
@@ -147,18 +142,9 @@ func (a *App) runPass(dbx *dropbox.Client, jingles []string, live bool, preproc 
 			return nil
 		},
 		func(ctx context.Context, result downloadResult) error {
-			uploads := dbx.WithContext(ctx)
-			log.Printf("Uploading %s", result.name)
-			if err := retry(ctx, fmt.Sprintf("upload %q", result.name), 3, 2*time.Second, func() error {
-				return uploads.UploadFileSoundcloud(result.exportPath, result.name, a.cfg.Paths.PostprocessSoundcloud)
-			}); err != nil {
-				return fmt.Errorf("upload %q failed: %w", result.name, err)
-			}
-			log.Printf("Copying to archive %s", result.name)
-			if err := retry(ctx, fmt.Sprintf("archive copy %q", result.name), 3, 2*time.Second, func() error {
-				return uploads.CopyToArchive(result.name, a.cfg.Paths.PostprocessSoundcloud, a.cfg.Paths.PostprocessArchive)
-			}); err != nil {
-				return fmt.Errorf("archive copy %q failed: %w", result.name, err)
+			publication := dbx.PreparePublication(result.exportPath, result.name, a.cfg.Paths.PostprocessSoundcloud, a.cfg.Paths.PostprocessArchive)
+			if err := publish(ctx, result.name, publication.Stage, publication.Archive); err != nil {
+				return err
 			}
 			if err := os.RemoveAll(filepath.Dir(result.importPath)); err != nil {
 				return err
@@ -166,6 +152,45 @@ func (a *App) runPass(dbx *dropbox.Client, jingles []string, live bool, preproc 
 			log.Printf("Uploaded %q", result.name)
 			return nil
 		})
+}
+
+func checkOutputCollisions(dbx *dropbox.Client, live, prerecord []dropbox.FileMetadata) error {
+	sources := make(map[string]string, len(live)+len(prerecord))
+	for _, queue := range []struct {
+		label string
+		files []dropbox.FileMetadata
+	}{{"live", live}, {"prerecord", prerecord}} {
+		for _, file := range queue.files {
+			name := dbx.RenameFile(file)
+			key := dropbox.OutputKey(name)
+			source := fmt.Sprintf("%s %q", queue.label, file.PathLower)
+			if previous, exists := sources[key]; exists {
+				return fmt.Errorf("programmes %s and %s both map to output %q", previous, source, name)
+			}
+			sources[key] = source
+		}
+	}
+	return nil
+}
+
+func publish(ctx context.Context, name string, stage, archive func(context.Context) error) error {
+	log.Printf("Uploading %s", name)
+	if err := retry(ctx, fmt.Sprintf("upload %q", name), 3, 2*time.Second, func() error {
+		return stage(ctx)
+	}); err != nil {
+		return fmt.Errorf("upload %q failed: %w", name, err)
+	}
+
+	// Finish a confirmed staging upload even if another worker has since failed.
+	finishCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	defer cancel()
+	log.Printf("Copying to archive %s", name)
+	if err := retry(finishCtx, fmt.Sprintf("archive copy %q", name), 3, 2*time.Second, func() error {
+		return archive(finishCtx)
+	}); err != nil {
+		return fmt.Errorf("archive copy %q failed: %w", name, err)
+	}
+	return nil
 }
 
 // runPipeline bounds in-flight files and joins every stage before returning.
@@ -301,14 +326,6 @@ func findMp3s(root string) ([]string, error) {
 	return out, nil
 }
 
-func withMp3Ext(name string) string {
-	ext := filepath.Ext(name)
-	if strings.EqualFold(ext, ".mp3") {
-		return name
-	}
-	return strings.TrimSuffix(name, ext) + ".mp3"
-}
-
 func filterMp3Files(files []dropbox.FileMetadata) []dropbox.FileMetadata {
 	if len(files) == 0 {
 		return files
@@ -363,7 +380,7 @@ func isRetryableError(err error) bool {
 		return apiErr.Retryable()
 	}
 	var netErr net.Error
-	return errors.As(err, &netErr)
+	return errors.As(err, &netErr) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.EOF)
 }
 
 func retryDelay(err error, base time.Duration, attempt int) time.Duration {
