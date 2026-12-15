@@ -18,7 +18,7 @@ import (
 
 const (
 	stereo     = "aresample=44100,aformat=sample_fmts=fltp:channel_layouts=stereo"
-	compressor = "acompressor=mode=downward:threshold=0.2511886432:ratio=2:attack=2000:release=9000:knee=1:makeup=1:detection=peak:link=maximum"
+	compressor = "acompressor=mode=downward:threshold=0.2511886432:ratio=2:attack=100:release=9000:knee=1:makeup=1:detection=peak:link=maximum"
 	limiter    = "alimiter=limit=0.6309573445:level_in=1:level_out=1:attack=6.2:release=50:level=false:latency=true"
 	statistics = "astats=reset=0:measure_perchannel=DC_offset+Min_level+Max_level+Number_of_samples:measure_overall=Number_of_samples"
 )
